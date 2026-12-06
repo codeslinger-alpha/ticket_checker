@@ -1,50 +1,42 @@
 package com.ticket_checker;
 
+import java.io.File;
+import java.io.FileNotFoundException;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
-
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Scanner;
-import java.util.Set;
-import java.util.concurrent.Executor;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
+
 import com.driftt.email.EmailMessage;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
-import com.microsoft.playwright.Locator.FilterOptions;
-import com.microsoft.playwright.Page.ScreenshotOptions;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.Cookie;
+import com.microsoft.playwright.options.WaitForSelectorState;
+import com.microsoft.playwright.options.WaitUntilState;
 import com.ticket_checker.MailService.Mail;
 
 import jakarta.mail.MessagingException;
 
-import static java.lang.Math.*;
-
-import java.nio.file.Paths;
+import static com.microsoft.playwright.options.AriaRole.BUTTON;
 import static java.lang.Integer.parseInt;
-import static com.microsoft.playwright.options.AriaRole.*;
-import static java.time.format.DateTimeFormatter.ofPattern;
-
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileNotFoundException;
-import java.io.InputStreamReader;
-import java.lang.classfile.ClassFile.Option;
+import static java.lang.Math.max;
 
 class TicketException extends Exception {
     TicketException(String errmsg) {
@@ -60,8 +52,30 @@ class CriticalTicketException extends Exception {
 
 public class Main {
 
-    static LocalDate start_date,
-            end_date = LocalDate.parse(Config.require("END_DATE"), ofPattern("yyyy-M-d"));
+    // ---------------- constants ----------------
+
+    // Always English: the site's button/time text is English, whatever the JVM locale is
+    static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-M-d", Locale.ENGLISH);
+    static final DateTimeFormatter DAY_BUTTON_FMT = DateTimeFormatter.ofPattern("dd MMM", Locale.ENGLISH);
+    static final DateTimeFormatter TIME_FMT = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("h:mm a")
+            .toFormatter(Locale.ENGLISH);
+
+    static final String SHOWTIMES_URL = "https://starcineplex.com/showtimes";
+    static final String LOGIN_PREFIX = "https://starcineplex.com/login";
+    static final String PAYMENT_PREFIX = "https://pay.sslcommerz.com/";
+
+    // One round trip for every seat: [state, id, aria-label]
+    static final String SEAT_SCAN_JS = "els => els.map(e => ["
+            + "e.getAttribute('data-seat-state'), "
+            + "e.getAttribute('data-seat-id'), "
+            + "e.getAttribute('aria-label')])";
+
+    // ---------------- configuration ----------------
+
+    static LocalDate start_date = parseOptionalDate(Config.get("START_DATE")); // null = start today
+    static LocalDate end_date = LocalDate.parse(Config.require("END_DATE").trim(), DATE_FMT);
 
     static LocalTime start_time = LocalTime.parse(Config.get("START_TIME", "00:00")),
             end_time = LocalTime.parse(Config.get("END_TIME", "23:59"));
@@ -78,14 +92,54 @@ public class Main {
     static int targetSeats = parseInt(Config.require("TARGET_SEATS"));
 
     static String phone = Config.require("PHONE");
-    // Load cookies from json file
 
-    static String[] mailRecipients = Config.require("RECIPIENTS").split("[\\s,;]+");
+    static int defaultTimeout = parseInt(Config.get("PLAYWRIGHT_DEFAULT_TIMEOUT", "5000"));
+    static int navigationTimeout = parseInt(Config.get("PLAYWRIGHT_NAVIGATION_TIMEOUT", "30000"));
+    static int pageChangeTimeout = parseInt(Config.get("PAGE_CHANGE_TIMEOUT", "10000"));
+    static int replyMinutes = parseInt(Config.get("REPLY_TIMEOUT", "10"));
+    static int pollSeconds = parseInt(Config.get("POLL_SECONDS", "5"));
+
+    static String[] mailRecipients = Config.require("RECIPIENTS").trim().split("[\\s,;]+");
+    static String botAddress = Config.require("TICKET_CHECKER_EMAIL").trim().toLowerCase();
     static List<Cookie> cookies = new ArrayList<>();
 
     static MailService mail = new MailService(
             Config.require("TICKET_CHECKER_EMAIL"),
             Config.require("TICKET_CHECKER_APP_PASSWORD"));
+
+    // ---------------- small helpers ----------------
+
+    static LocalDate parseOptionalDate(String s) {
+        return (s == null || s.isBlank()) ? null : LocalDate.parse(s.trim(), DATE_FMT);
+    }
+
+    // "Alice Smith <alice@example.com>" -> "alice@example.com"
+    static String addressOf(String sender) {
+        int lt = sender.lastIndexOf('<');
+        int gt = sender.lastIndexOf('>');
+        String address = (lt >= 0 && gt > lt) ? sender.substring(lt + 1, gt) : sender;
+        return address.trim().toLowerCase();
+    }
+
+    // True for a new mail from one of the recipients (never from the bot itself)
+    static boolean isReplyFromRecipient(Mail m) {
+        String from = addressOf(m.sender);
+
+        if (from.isEmpty() || from.equals(botAddress))
+            return false;
+
+        for (String r : mailRecipients)
+            if (r.trim().equalsIgnoreCase(from))
+                return true;
+
+        return false;
+    }
+
+    // First line of an exception message (Playwright messages carry a long call log)
+    static String brief(Throwable e) {
+        String m = String.valueOf(e.getMessage());
+        return m.lines().findFirst().orElse(m);
+    }
 
     static boolean clickButton(Page page, String text) {
         try {
@@ -98,14 +152,9 @@ public class Main {
         }
     }
 
-    static FilterOptions locatorText(String regex) {
-        return new Locator.FilterOptions()
-                .setHasText(Pattern.compile("Interstellar|Inception"));
-    }
-
     static LocalTime toLocalTime(String time) {
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("h:mm a");
-        return LocalTime.parse(time, formatter);
+        // The site may use a non-breaking space before AM/PM
+        return LocalTime.parse(time.replace('\u00A0', ' ').replace('\u202F', ' ').trim(), TIME_FMT);
     }
 
     static int suffixToInt(String str) {
@@ -183,26 +232,162 @@ public class Main {
         return seats;
     }
 
-    static void waitForPageChange(Page page, String prevURL) throws TimeoutError {
-        page.waitForURL(u -> !u.equals(prevURL),
-                new Page.WaitForURLOptions().setTimeout(
-                        parseInt(Config.get("PLAYWRIGHT_NAVIGATION_TIMEOUT", "30000"))));
+    // ---------------- page helpers ----------------
 
+    // The showtimes of the wanted movie on one date, plus the date's button label
+    record Day(Locator showtimes, String label) {
     }
 
-    static boolean tryReset(Supplier<Object[]> reset) {
+    // Reload the showtimes page, pick date + branch, and find the movie's showtimes.
+    // Throws TimeoutError (with a readable message) if any of that fails.
+    static Day openDay(Page page, LocalDate day) {
+        page.navigate(SHOWTIMES_URL);
+
+        String label = day.format(DAY_BUTTON_FMT);
+
+        if (!clickButton(page, label) || !clickButton(page, branch))
+            throw new TimeoutError("Couldn't select date '" + label + "' or branch '" + branch + "'");
+
+        // last() = innermost matching <li>
+        var movieBar = page.locator("li").filter(new Locator.FilterOptions().setHasText(movie)).last();
+        var showtimes = movieBar.locator("a.stub:has(span:has(" + format + "))");
+
+        // Wait until the list has rendered at all, then look for our movie WITHOUT waiting:
+        // a date where the movie isn't playing is skipped immediately instead of after a timeout.
+        try {
+            page.locator("a.stub").first().waitFor(new Locator.WaitForOptions().setTimeout(defaultTimeout));
+        } catch (TimeoutError e) {
+            throw new TimeoutError("No showtimes listed for " + label);
+        }
+
+        if (showtimes.count() == 0)
+            throw new TimeoutError("No showtimes of '" + movie + "' on " + label);
+
+        return new Day(showtimes, label);
+    }
+
+    // true = back on the showtimes list, false = couldn't get back
+    static boolean tryReset(Supplier<Day> reset) {
         try {
             reset.get();
+            return true;
+        } catch (TimeoutError e) {
+            System.err.println("Couldn't go back to the showtimes list: " + brief(e));
+            return false;
+        }
+    }
+
+    // Wait until the URL differs from prevURL (returns as soon as navigation commits)
+    static void waitForPageChange(Page page, String prevURL) throws TimeoutError {
+        page.waitForURL(u -> !u.equals(prevURL),
+                new Page.WaitForURLOptions()
+                        .setWaitUntil(WaitUntilState.COMMIT)
+                        .setTimeout(pageChangeTimeout));
+    }
+
+    static Locator seatLocator(Page page, String seatId) {
+        return page.locator("button[data-seat-id='" + seatId + "']");
+    }
+
+    // Event-driven wait for a seat to reach a state (no sleeping, no stale reads)
+    static boolean waitSeatState(Page page, String seatId, String state, double timeoutMs) {
+        try {
+            page.locator("button[data-seat-id='" + seatId + "'][data-seat-state='" + state + "']")
+                    .waitFor(new Locator.WaitForOptions()
+                            .setState(WaitForSelectorState.ATTACHED)
+                            .setTimeout(timeoutMs));
             return true;
         } catch (TimeoutError e) {
             return false;
         }
     }
 
+    // ---------------- seat map ----------------
+
+    // Hall size (from ALL seats, sold ones included) + the usable available seat ids
+    record SeatScan(int rows, int cols, List<String> available) {
+    }
+
+    @SuppressWarnings("unchecked")
+    static SeatScan scanSeats(Page page, Locator allSeats) {
+        List<List<Object>> raw = (List<List<Object>>) allSeats.evaluateAll(SEAT_SCAN_JS);
+        return parseSeats(page, raw);
+    }
+
+    static SeatScan parseSeats(Page page, List<List<Object>> raw) {
+        int rows = 0, cols = 0;
+        List<String> available = new ArrayList<>();
+
+        for (List<Object> s : raw) {
+            String state = (String) s.get(0), id = (String) s.get(1), label = (String) s.get(2);
+
+            if (id == null || id.isEmpty())
+                continue;
+
+            int idrow, idcol;
+            try {
+                idrow = id.charAt(0) - 'A' + 1;
+                idcol = suffixToInt(id);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (idrow < 1 || idcol < 1)
+                continue;
+
+            // Hall size comes from every seat, whatever its state or price
+            rows = max(rows, idrow);
+            cols = max(cols, idcol);
+
+            // Sold seats are skipped before parsing the price: their label may have none
+            if (!"available".equals(state) && !"selected".equals(state))
+                continue;
+            if (idrow <= topOffset || idcol <= leftOffset || label == null)
+                continue;
+
+            int price;
+            try {
+                price = suffixToInt(label);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (price < minPrice || price > maxPrice)
+                continue;
+
+            if ("selected".equals(state)) {
+                seatLocator(page, id).click(); // leftover selection: release it first
+                if (!waitSeatState(page, id, "available", 2000))
+                    continue;
+            }
+            available.add(id);
+        }
+        return new SeatScan(rows, cols, available);
+    }
+
+    static boolean[][] buildGrid(SeatScan scan) {
+        boolean[][] grid = new boolean[scan.rows()][scan.cols()];
+        for (String id : scan.available()) {
+            int idrow = id.charAt(0) - 'A' + 1, idcol = suffixToInt(id);
+            if (idrow > scan.rows() - bottomOffset || idcol > scan.cols() - rightOffset)
+                continue;
+            grid[idrow - 1][idcol - 1] = true;
+        }
+        return grid;
+    }
+
+    // ---------------- main ----------------
+
     public static void main(String[] args) {
 
         try (Playwright pl = Playwright.create();
                 Scanner cookie_file = new Scanner(new File(Config.require("COOKIE_PATH")), "UTF-8")) {
+
+            if (targetSeats < 1)
+                throw new CriticalTicketException("TARGET_SEATS must be at least 1");
+            if (start_date != null && start_date.isAfter(end_date))
+                throw new CriticalTicketException("START_DATE is after END_DATE");
+
+            ZoneId zone = ZoneId.of(Config.get("ZONE_ID", "Asia/Dhaka"));
+
             mail.sendMail("Started ticket_checker", "Email service works!", mailRecipients);
 
             var browserConfig = new BrowserType.LaunchOptions();
@@ -213,14 +398,14 @@ public class Main {
                     browserConfig);
 
             var context = browser.newContext();
-            context.setDefaultTimeout(parseInt(Config.get("PLAYWRIGHT_DEFAULT_TIMEOUT", "5000")));
-            context.setDefaultNavigationTimeout(parseInt(Config.get("PLAYWRIGHT_NAVIGATION_TIMEOUT", "30000")));
-            while (cookie_file.hasNextLine()) {
+            context.setDefaultTimeout(defaultTimeout);
+            context.setDefaultNavigationTimeout(navigationTimeout);
 
-                String ___ = cookie_file.nextLine().trim();
-                if (___.isEmpty())
+            while (cookie_file.hasNextLine()) {
+                String raw = cookie_file.nextLine().trim();
+                if (raw.isEmpty())
                     continue;
-                var line = ___.split("\\s+");
+                var line = raw.split("\\s+");
                 if (line.length != 6)
                     throw new RuntimeException("Invalid syntax in config file");
                 cookies.add(new Cookie(line[0],
@@ -233,52 +418,30 @@ public class Main {
 
             context.addCookies(cookies);
             var page = context.newPage();
-            start_date = LocalDate.parse(Config.get("START_DATE"), ofPattern("yyyy-M-d", Locale.ENGLISH));
+
             while (true) {
-                var __start = System.nanoTime();
-                if (start_date == null || start_date.compareTo(LocalDate.now()) < 0)
-                    start_date = LocalDate.now(ZoneId.of(Config.get("ZONE_ID", "Asia/Dhaka")));
-                if (start_date.isAfter(end_date))
-                    throw new CriticalTicketException("Start date or Current Date after End date");
-                for (var _cur = start_date; !_cur.isAfter(end_date); _cur = _cur.plusDays(1)) {
-                    final var cur = _cur;
-                    Supplier<Object[]> reset = () -> {
-                        page.navigate("https://starcineplex.com/showtimes");
+                long sweepStart = System.nanoTime();
 
-                        String formattedDate = cur.format(DateTimeFormatter.ofPattern("dd MMM"));
+                LocalDate today = LocalDate.now(zone);
+                if (today.isAfter(end_date))
+                    throw new CriticalTicketException("End date " + end_date + " has passed");
+                LocalDate from = (start_date != null && start_date.isAfter(today)) ? start_date : today;
 
-                        if (!clickButton(page, formattedDate) || !clickButton(page, branch))
-                            throw new TimeoutError("");
+                for (LocalDate cur = from; !cur.isAfter(end_date); cur = cur.plusDays(1)) {
+                    final LocalDate day = cur;
+                    Supplier<Day> reset = () -> openDay(page, day);
 
-                        var movieBar = page.locator("li").filter(new Locator.FilterOptions().setHasText(movie)).last();// so
-                                                                                                                       // that
-                                                                                                                       // it
-                                                                                                                       // returns
-                                                                                                                       // the
-                        // last(innermost) match
-                        /* System.err.println("Found movie"); */
-                        var showtimes = movieBar.locator("a.stub:has(span:has(" + format + "))");
-                        try {
-                            showtimes.first().waitFor(new Locator.WaitForOptions().setTimeout(5_000));
-                        } catch (TimeoutError e) {
-                            System.err.println("No showtimes for " + formattedDate);
-                            throw e;
-                        }
-
-                        return new Object[] { showtimes, formattedDate };
-                    };
-                    Object[] returnValue;
+                    Day opened;
                     try {
-                        returnValue = reset.get();
+                        opened = reset.get();
                     } catch (TimeoutError e) {
+                        System.err.println("Skipping " + day + ": " + brief(e));
                         continue;
                     }
-                    Locator showtimes = (Locator) returnValue[0];
-                    String formattedDate = (String) returnValue[1];
-                    /* System.err.println("Found showtimes " + showtimes.count()); */
-                    for (int i = 0; i < showtimes.count(); i++) {
+                    Locator showtimes = opened.showtimes();
+                    String formattedDate = opened.label();
 
-                        Set<String> rollbackSeats = new HashSet<>();// To avoid duplicate
+                    for (int i = 0; i < showtimes.count(); i++) {
                         try {
 
                             var showtime = showtimes.nth(i);
@@ -288,83 +451,50 @@ public class Main {
                             } catch (TimeoutError e) {
                                 throw new TicketException("Error extracting showtime innerText");
                             }
-                            /* System.err.println(time); */
-                            var showTime = toLocalTime(time);
-                            if (showTime.compareTo(start_time) < 0 || showTime.compareTo(end_time) > 0)
+
+                            LocalTime showTime;
+                            try {
+                                showTime = toLocalTime(time);
+                            } catch (DateTimeParseException e) {
+                                throw new TicketException("Can't parse showtime '" + time + "'");
+                            }
+                            if (showTime.isBefore(start_time) || showTime.isAfter(end_time))
                                 continue;
+
                             try {
                                 showtime.click();
                             } catch (TimeoutError e) {
                                 throw new TicketException("Error clicking showtime " + time);
                             }
+
                             var allSeats = page.locator("button[data-seat-state]");
                             try {
-                                allSeats.first().waitFor(new Locator.WaitForOptions().setTimeout(5_000));
+                                allSeats.first().waitFor(new Locator.WaitForOptions().setTimeout(defaultTimeout));
                             } catch (TimeoutError e) {
                                 throw new TicketException("No seats for " + formattedDate + " " + time);
                             }
 
-                            int rows = 0, cols = 0;
-                            var seats = new ArrayList<String>();
-
-                            for (int j = 0; j < allSeats.count(); j++) {
-                                String id, tmp;
-                                var seat = allSeats.nth(j);
-                                try {
-                                    id = seat.getAttribute("data-seat-id");
-                                    tmp = seat.getAttribute("aria-label");
-                                } catch (TimeoutError e) {
-                                    throw new TicketException("Error extracting 'allSeats' attributes");
-                                }
-                                int price = suffixToInt(tmp);
-                                // System.err.println("Price=" + price);
-                                int idrow = id.charAt(0) - 'A' + 1, idcol = suffixToInt(id);
-                                if (price < minPrice || price > maxPrice || idrow <= topOffset || idcol <= leftOffset)
-                                    continue;
-                                if (seat.getAttribute("data-seat-state").equals("selected")) {
-                                    seat.click();// unselect
-                                    System.err.println("Unselected");
-                                }
-                                if (seat.getAttribute("data-seat-state").equals("available"))
-                                    seats.add(id);
-                                rows = max(idrow, rows);
-                                cols = max(cols, idcol);
-                            }
-                            /* System.err.println(rows + " " + cols); */
-                            if (rows == 0 || cols == 0)
+                            SeatScan scan = scanSeats(page, allSeats);
+                            if (scan.rows() == 0 || scan.cols() == 0)
                                 throw new TicketException("Row or column size is zero");
-                            boolean[][] grid = new boolean[rows][cols];
-                            for (String id : seats) {
-                                int idrow = id.charAt(0) - 'A' + 1, idcol = suffixToInt(id);
-                                if (idrow > rows - bottomOffset || idcol > cols - rightOffset)
-                                    continue;
-                                grid[idrow - 1][idcol - 1] = true;
-                            }
 
-                            var selectedSeats = solveGrid(grid);
+                            var selectedSeats = solveGrid(buildGrid(scan));
                             System.err.println(selectedSeats);
                             if (selectedSeats.size() != targetSeats) {
                                 throw new TicketException("Not enough seats found");
                             }
-                            int cnt = 0;
 
+                            int cnt = 0;
                             for (Pair p : selectedSeats) {
                                 String seatId = "" + (char) (p.i + 'A') + (1 + p.j);
-                                /* System.err.print(seatId + " "); */
                                 try {
-                                    var seatbutton = page
-                                            .locator("button[data-seat-id='" + seatId + "']");
-                                    if (seatbutton.getAttribute("data-seat-state").equals("available")) {
-                                        seatbutton.click();
-                                        rollbackSeats.add(seatId);
+                                    var seatButton = seatLocator(page, seatId);
+                                    if ("available".equals(seatButton.getAttribute("data-seat-state")))
+                                        seatButton.click();
 
-                                    }
-                                    /* System.err.println(seatbutton.getAttribute("data-seat-state")); */
-
-                                    if (seatbutton.getAttribute("data-seat-state").equals("selected")) {
+                                    if (waitSeatState(page, seatId, "selected", 2000))
                                         cnt++;
-                                        rollbackSeats.add(seatId);
-                                    } else
+                                    else
                                         break;
                                 } catch (TimeoutError e) {
                                     break;
@@ -373,11 +503,10 @@ public class Main {
                             if (cnt != targetSeats) {
                                 throw new TicketException("Couldn't select all seats");
                             }
-                            rollbackSeats.clear();
+
                             byte[] ss = page.screenshot();
 
                             String before = page.url();
-
                             page.locator("button:has-text('Continue')").click();
 
                             try {
@@ -386,102 +515,78 @@ public class Main {
                                 throw new TicketException("Page didn't change after Continue");
                             }
 
-                            if (page.url().startsWith("https://starcineplex.com/login")) {
+                            if (page.url().startsWith(LOGIN_PREFIX)) {
                                 throw new CriticalTicketException("Your cookies may be expired");
                             }
                             page.locator("input[id='tenant-terms-accept']").check();
                             page.locator("input[id='tenant-checkout-phone']").fill(phone);
-                            before = page.url();
+
                             page.locator("button[aria-label^='Pay']").click();
 
+                            // Wait for the gateway itself (the first URL change may be an intermediate hop)
                             try {
-                                waitForPageChange(page, before);
+                                page.waitForURL(u -> u.startsWith(PAYMENT_PREFIX),
+                                        new Page.WaitForURLOptions()
+                                                .setWaitUntil(WaitUntilState.COMMIT)
+                                                .setTimeout(pageChangeTimeout));
                             } catch (TimeoutError e) {
-                                throw new TicketException("Page didn't change after Pay");
-                            }
-                            System.err.println("Current URL: " + page.url());
-                            if (!page.url().startsWith("https://pay.sslcommerz.com/")) {
                                 throw new TicketException(
-                                        "Couldnt load payment url. Maybe payment already in progress");
+                                        "Couldn't load payment page. Maybe payment already in progress");
                             }
+                            System.err.println("Reached payment page"); // the URL itself is a live payment session
 
-                            // Wait for reply
-                            // Run on separate thread
-                            ExecutorService exec = Executors.newSingleThreadExecutor();
-                            Future<Optional<Mail>> pending = exec
-                                    .submit(() -> mail.waitForMail(parseInt(Config.get("REPLY_TIMEOUT", "10")),
-                                            TimeUnit.MINUTES, new Predicate<MailService.Mail>() {
-                                                // "Alice Smith <alice@example.com>" -> "alice@example.com"
-                                                private static String addressOf(String sender) {
-                                                    int lt = sender.lastIndexOf('<');
-                                                    int gt = sender.lastIndexOf('>');
-                                                    String address = (lt >= 0 && gt > lt) ? sender.substring(lt + 1, gt)
-                                                            : sender;
-                                                    return address.trim().toLowerCase();
-                                                }
-
-                                                @Override
-                                                public boolean test(Mail m) {
-                                                    for (String r : mailRecipients)
-                                                        if (r.equalsIgnoreCase(addressOf(m.sender)))
-                                                            return true;
-
-                                                    return false;
-                                                }
-
-                                            }));
-                            Thread.sleep(2000);// wait till listener starts
-                            mail.sendMailWithBytes(movie + " Payment",
-                                    "Please complete payment from this link:\n" + page.url()
-                                            + "\n Please reply to terminate program. Reply 'Cancel'(Without quotes. Write nothing else) to cancel this ticket. ",
-                                    mailRecipients, ss,
-                                    "selected-seats.png", "image/png");
+                            // Wait for reply on a separate (daemon) thread
+                            ExecutorService exec = Executors.newSingleThreadExecutor(r -> {
+                                Thread t = new Thread(r, "mail-wait");
+                                t.setDaemon(true); // never keeps the JVM alive
+                                return t;
+                            });
                             try {
-                                var found = pending.get();
-                                if (!found.isEmpty()) {
-                                    // System.err.println("Your reply:\n" + found.get().body);
-                                    String reply = EmailMessage.read(found.get().body)
-                                            .getReply()
-                                            .trim();
-                                    System.err.println("Formatted:\n" + reply);
-                                    if (reply.equalsIgnoreCase("cancel")) {
+                                Callable<Optional<Mail>> waitTask = () -> mail.waitForMail(
+                                        replyMinutes, TimeUnit.MINUTES, Main::isReplyFromRecipient);
+                                Future<Optional<Mail>> pending = exec.submit(waitTask);
 
+                                Thread.sleep(2000);// wait till listener starts
+                                mail.sendMailWithBytes(movie + " Payment",
+                                        "Please complete payment from this link:\n" + page.url()
+                                                + "\n Please reply to terminate program. Reply 'Cancel'(Without quotes. Write nothing else) to cancel this ticket. ",
+                                        mailRecipients, ss,
+                                        "selected-seats.png", "image/png");
+
+                                Optional<Mail> found = pending.get();
+                                if (found.isPresent()) {
+                                    String reply = Objects.toString(
+                                            EmailMessage.read(found.get().body).getReply(), "").trim();
+                                    System.err.println("Formatted:\n" + reply);
+
+                                    // First line only, letters only: "Cancel", "cancel." and
+                                    // "Cancel\n\nSent from my phone" all count; "don't cancel" does not
+                                    String first = reply.lines().findFirst().orElse("").trim();
+                                    if (first.replaceAll("[^A-Za-z]", "").equalsIgnoreCase("cancel")) {
                                         if (clickButton(page, "Go back to previous page"))
                                             System.err.println("Canceled ticket");
-
                                     }
                                     return;
                                 }
                                 System.err.println("Continuing as didn't get any reply...");
                             } finally {
-                                exec.shutdown();
+                                exec.shutdownNow(); // also interrupts the mail wait if we failed before get()
                             }
-                            reset.get();
-                        } catch (TicketException e) {
 
-                            System.out.println(e);
-                            /*
-                             * if (!rollbackSeats.isEmpty()) {
-                             * System.out.println("Unlocking selected seats");
-                             * for (String seatId : rollbackSeats) {
-                             * try {
-                             * page.locator("button[data-seat-id='" + seatId + "']")
-                             * .click();
-                             * } catch (TimeoutError e2) {
-                             * System.out.println("Error unlocking " + seatId);
-                             * break;
-                             * }
-                             * }
-                             * rollbackSeats.clear();
-                             * }
-                             */
-                            reset.get();
+                            if (!tryReset(reset))
+                                break;
+
+                        } catch (TicketException | TimeoutError e) {
+
+                            System.out.println(e.getClass().getSimpleName() + ": " + brief(e));
+                            if (!tryReset(reset))
+                                break; // can't get back to the list: give up on this date
                         }
                     }
                 }
-                var __end = System.nanoTime();
-                double diffSec = (__end - __start) / 1e9;
-                System.out.println("Process took " + diffSec + " seconds");
+
+                System.out.println("Process took " + (System.nanoTime() - sweepStart) / 1e9 + " seconds");
+                Thread.sleep(pollSeconds * 1000L);
             }
 
         } catch (CriticalTicketException e) {
@@ -502,7 +607,7 @@ public class Main {
                 System.err.println(e2);
             }
         } catch (Exception e) {
-            System.err.println(e);
+            e.printStackTrace();
             try {
                 mail.sendMail("Some error has occured . Exiting...", e.toString(), mailRecipients);
             } catch (MessagingException e2) {
