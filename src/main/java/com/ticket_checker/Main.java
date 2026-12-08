@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import com.driftt.email.EmailMessage;
+import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
@@ -54,7 +55,8 @@ public class Main {
 
     // ---------------- constants ----------------
 
-    // Always English: the site's button/time text is English, whatever the JVM locale is
+    // Always English: the site's button/time text is English, whatever the JVM
+    // locale is
     static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-M-d", Locale.ENGLISH);
     static final DateTimeFormatter DAY_BUTTON_FMT = DateTimeFormatter.ofPattern("dd MMM", Locale.ENGLISH);
     static final DateTimeFormatter TIME_FMT = new DateTimeFormatterBuilder()
@@ -135,7 +137,8 @@ public class Main {
         return false;
     }
 
-    // First line of an exception message (Playwright messages carry a long call log)
+    // First line of an exception message (Playwright messages carry a long call
+    // log)
     static String brief(Throwable e) {
         String m = String.valueOf(e.getMessage());
         return m.lines().findFirst().orElse(m);
@@ -147,7 +150,7 @@ public class Main {
                     new Page.GetByRoleOptions().setName(text)).click(new Locator.ClickOptions().setForce(true));
             return true;
         } catch (TimeoutError e) {
-            System.out.println("Error clicking " + text);
+            System.out.println("Error clicking " + text + "\n." + e);
             return false;
         }
     }
@@ -165,18 +168,7 @@ public class Main {
         return Integer.parseInt(sb.reverse().toString());
     }
 
-    static class Pair {
-        int i, j;
-
-        Pair(int ii, int jj) {
-            i = ii;
-            j = jj;
-        }
-
-        @Override
-        public String toString() {
-            return "(" + i + "," + j + ")";
-        }
+    static record Pair(int i, int j) {
     }
 
     static List<Pair> solveGrid(boolean[][] grid) {
@@ -238,22 +230,44 @@ public class Main {
     record Day(Locator showtimes, String label) {
     }
 
-    // Reload the showtimes page, pick date + branch, and find the movie's showtimes.
+    // Reload the showtimes page, pick date + branch, and find the movie's
+    // showtimes.
     // Throws TimeoutError (with a readable message) if any of that fails.
-    static Day openDay(Page page, LocalDate day) {
-        page.navigate(SHOWTIMES_URL);
+    static boolean debugDumped = false;
 
+    static void dumpDebug(Page page, String why) {
+        if (debugDumped)
+            return; // once is enough, don't fill the disk
+        debugDumped = true;
+        try {
+            String stamp = String.valueOf(System.currentTimeMillis());
+            System.err.println("DEBUG [" + why + "] url=" + page.url() + " title=" + page.title());
+            System.err.println("Buttons on page: " + page.getByRole(BUTTON).allInnerTexts());
+            page.screenshot(new Page.ScreenshotOptions()
+                    .setPath(java.nio.file.Path.of("debug-" + stamp + ".png")).setFullPage(true));
+            java.nio.file.Files.writeString(java.nio.file.Path.of("debug-" + stamp + ".html"), page.content());
+        } catch (Exception e) {
+            System.err.println("debug dump failed: " + brief(e));
+        }
+    }
+
+    static Day openDay(Page page, LocalDate day) {
+        var resp = page.navigate(SHOWTIMES_URL);
+        System.err.println("HTTP " + (resp == null ? "?" : resp.status()) + " " + page.url());
         String label = day.format(DAY_BUTTON_FMT);
 
-        if (!clickButton(page, label) || !clickButton(page, branch))
+        if (!clickButton(page, label) || !clickButton(page, branch)) {
+            dumpDebug(page, "date/branch click");
             throw new TimeoutError("Couldn't select date '" + label + "' or branch '" + branch + "'");
-
+        }
         // last() = innermost matching <li>
         var movieBar = page.locator("li").filter(new Locator.FilterOptions().setHasText(movie)).last();
         var showtimes = movieBar.locator("a.stub:has(span:has(" + format + "))");
 
-        // Wait until the list has rendered at all, then look for our movie WITHOUT waiting:
-        // a date where the movie isn't playing is skipped immediately instead of after a timeout.
+        // Wait until the list has rendered at all, then look for our movie WITHOUT
+        // waiting:
+        // a date where the movie isn't playing is skipped immediately instead of after
+        // a timeout.
         try {
             page.locator("a.stub").first().waitFor(new Locator.WaitForOptions().setTimeout(defaultTimeout));
         } catch (TimeoutError e) {
@@ -277,7 +291,8 @@ public class Main {
         }
     }
 
-    // Wait until the URL differs from prevURL (returns as soon as navigation commits)
+    // Wait until the URL differs from prevURL (returns as soon as navigation
+    // commits)
     static void waitForPageChange(Page page, String prevURL) throws TimeoutError {
         page.waitForURL(u -> !u.equals(prevURL),
                 new Page.WaitForURLOptions()
@@ -304,7 +319,8 @@ public class Main {
 
     // ---------------- seat map ----------------
 
-    // Hall size (from ALL seats, sold ones included) + the usable available seat ids
+    // Hall size (from ALL seats, sold ones included) + the usable available seat
+    // ids
     record SeatScan(int rows, int cols, List<String> available) {
     }
 
@@ -397,7 +413,10 @@ public class Main {
             var browser = pl.firefox().launch(
                     browserConfig);
 
-            var context = browser.newContext();
+            var context = browser.newContext(new Browser.NewContextOptions()
+                    .setLocale("en-GB") // use whatever your PC browser shows ("07 Dec" = day-first)
+                    .setTimezoneId("Asia/Dhaka")
+                    .setViewportSize(1280, 720));
             context.setDefaultTimeout(defaultTimeout);
             context.setDefaultNavigationTimeout(navigationTimeout);
 
@@ -418,7 +437,10 @@ public class Main {
 
             context.addCookies(cookies);
             var page = context.newPage();
-
+            page.onResponse(r -> {
+                if (r.status() >= 400)
+                    System.err.println("HTTP " + r.status() + " " + r.url());
+            });
             while (true) {
                 long sweepStart = System.nanoTime();
 
