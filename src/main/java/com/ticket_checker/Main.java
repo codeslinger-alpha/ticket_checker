@@ -100,12 +100,13 @@ public class Main {
     static int navigationTimeout = parseInt(Config.get("PLAYWRIGHT_NAVIGATION_TIMEOUT", "30000"));
     static int pageChangeTimeout = parseInt(Config.get("PAGE_CHANGE_TIMEOUT", "10000"));
     static int replyMinutes = parseInt(Config.get("REPLY_TIMEOUT", "10"));
-    static int pollSeconds = parseInt(Config.get("POLL_SECONDS","0"));
+    static int pollSeconds = parseInt(Config.get("POLL_SECONDS", "0"));
 
     static String[] mailRecipients = Config.require("RECIPIENTS").trim().split("[\\s,;]+");
     static String botAddress = Config.require("TICKET_CHECKER_EMAIL").trim().toLowerCase();
     static List<Cookie> cookies = new ArrayList<>();
 
+    static boolean debug = Config.get("DEBUG", "false").equalsIgnoreCase("true");
     static MailService mail = new MailService(
             Config.require("TICKET_CHECKER_EMAIL"),
             Config.require("TICKET_CHECKER_APP_PASSWORD"));
@@ -254,11 +255,17 @@ public class Main {
 
     static Day openDay(Page page, LocalDate day) {
         var resp = page.navigate(SHOWTIMES_URL);
-        System.err.println("HTTP " + (resp == null ? "?" : resp.status()) + " " + page.url());
+        int status = resp == null ? 0 : resp.status();
+        System.err.println("HTTP " + status + " " + page.url());
+        if (status == 403 || status == 429)
+            throw new IllegalStateException("Site answered HTTP " + status
+                    + " (bot protection or rate limit). Stopping instead of retrying.");
+
         String label = day.format(DAY_BUTTON_FMT);
 
         if (!clickButton(page, label) || !clickButton(page, branch)) {
-            dumpDebug(page, "date/branch click");
+            if (debug)
+                dumpDebug(page, "date/branch click");
             throw new TimeoutError("Couldn't select date '" + label + "' or branch '" + branch + "'");
         }
         // last() = innermost matching <li>
@@ -323,7 +330,7 @@ public class Main {
 
     // Hall size (from ALL seats, sold ones included) + the usable available seat
     // ids
-    record SeatScan(int rows, int cols, List<String> available) {
+    record SeatScan(int rows, int cols, List<Pair> available) {
     }
 
     @SuppressWarnings("unchecked")
@@ -334,7 +341,7 @@ public class Main {
 
     static SeatScan parseSeats(Page page, List<List<Object>> raw, HashMap<Pair, String> seatId) {
         int rows = 0, cols = 0;
-        List<String> available = new ArrayList<>();
+        List<Pair> available = new ArrayList<>();// 1 based
 
         for (List<Object> s : raw) {
             String state = (String) s.get(0), id = (String) s.get(1), label = (String) s.get(2);
@@ -346,7 +353,7 @@ public class Main {
             try {
                 idrow = id.charAt(0) - 'A' + 1;
                 idcol = suffixToInt(id);
-                seatId.put(new Pair(idrow, idcol),id);
+                seatId.put(new Pair(idrow, idcol), id);// 1 based index
             } catch (NumberFormatException e) {
                 e.printStackTrace();
                 continue;
@@ -379,15 +386,15 @@ public class Main {
                 if (!waitSeatState(page, id, "available", 2000))
                     continue;
             }
-            available.add(id);
+            available.add(new Pair(idrow, idcol));
         }
         return new SeatScan(rows, cols, available);
     }
 
     static boolean[][] buildGrid(SeatScan scan) {
         boolean[][] grid = new boolean[scan.rows()][scan.cols()];
-        for (String id : scan.available()) {
-            int idrow = id.charAt(0) - 'A' + 1, idcol = suffixToInt(id);
+        for (Pair id : scan.available()) {
+            int idrow = id.i(), idcol = id.j();
             if (idrow > scan.rows() - bottomOffset || idcol > scan.cols() - rightOffset)
                 continue;
             grid[idrow - 1][idcol - 1] = true;
@@ -420,7 +427,7 @@ public class Main {
 
             var context = browser.newContext(new Browser.NewContextOptions()
                     .setLocale("en-GB") // use whatever your PC browser shows ("07 Dec" = day-first)
-                    .setTimezoneId("Asia/Dhaka")
+                    .setTimezoneId(zone.getId())
                     .setViewportSize(1280, 720));
             context.setDefaultTimeout(defaultTimeout);
             context.setDefaultNavigationTimeout(navigationTimeout);
@@ -442,10 +449,11 @@ public class Main {
 
             context.addCookies(cookies);
             var page = context.newPage();
-            page.onResponse(r -> {
-                if (r.status() >= 400)
-                    System.err.println("HTTP " + r.status() + " " + r.url());
-            });
+            if (debug)
+                page.onResponse(r -> {
+                    if (r.status() >= 400)
+                        System.err.println("HTTP " + r.status() + " " + r.url());
+                });
             while (true) {
                 long sweepStart = System.nanoTime();
 
@@ -500,8 +508,8 @@ public class Main {
                             } catch (TimeoutError e) {
                                 throw new TicketException("No seats for " + formattedDate + " " + time);
                             }
-                            HashMap<Pair, String> seatIdMap=new HashMap<>();
-                            SeatScan scan = scanSeats(page, allSeats,seatIdMap);
+                            HashMap<Pair, String> seatIdMap = new HashMap<>();
+                            SeatScan scan = scanSeats(page, allSeats, seatIdMap);
                             if (scan.rows() == 0 || scan.cols() == 0)
                                 throw new TicketException("Row or column size is zero");
 
@@ -513,7 +521,14 @@ public class Main {
 
                             int cnt = 0;
                             for (Pair p : selectedSeats) {
-                                String seatId = seatIdMap.get(new Pair(p.i(), p.j()))/* "" + (char) (p.i + 'A') + (1 + p.j) => This expression doesn't always work. Like E06 instead of E6. Fix: use map */;
+                                String seatId = seatIdMap.get(new Pair(p.i() + 1, p.j() + 1))/*
+                                                                                              * "" + (char) (p.i + 'A')
+                                                                                              * + (1 + p.j) => This
+                                                                                              * expression doesn't
+                                                                                              * always work. Like E06
+                                                                                              * instead of E6. Fix: use
+                                                                                              * map
+                                                                                              */;
                                 try {
                                     var seatButton = seatLocator(page, seatId);
                                     if ("available".equals(seatButton.getAttribute("data-seat-state")))
