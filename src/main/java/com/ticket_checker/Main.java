@@ -9,6 +9,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -99,7 +100,7 @@ public class Main {
     static int navigationTimeout = parseInt(Config.get("PLAYWRIGHT_NAVIGATION_TIMEOUT", "30000"));
     static int pageChangeTimeout = parseInt(Config.get("PAGE_CHANGE_TIMEOUT", "10000"));
     static int replyMinutes = parseInt(Config.get("REPLY_TIMEOUT", "10"));
-    static int pollSeconds = parseInt(Config.get("POLL_SECONDS", "5"));
+    static int pollSeconds = parseInt(Config.get("POLL_SECONDS","0"));
 
     static String[] mailRecipients = Config.require("RECIPIENTS").trim().split("[\\s,;]+");
     static String botAddress = Config.require("TICKET_CHECKER_EMAIL").trim().toLowerCase();
@@ -313,6 +314,7 @@ public class Main {
                             .setTimeout(timeoutMs));
             return true;
         } catch (TimeoutError e) {
+            System.err.println("Error in waitSeatStateI(): " + e);
             return false;
         }
     }
@@ -325,12 +327,12 @@ public class Main {
     }
 
     @SuppressWarnings("unchecked")
-    static SeatScan scanSeats(Page page, Locator allSeats) {
+    static SeatScan scanSeats(Page page, Locator allSeats, HashMap<Pair, String> seatId) {
         List<List<Object>> raw = (List<List<Object>>) allSeats.evaluateAll(SEAT_SCAN_JS);
-        return parseSeats(page, raw);
+        return parseSeats(page, raw, seatId);
     }
 
-    static SeatScan parseSeats(Page page, List<List<Object>> raw) {
+    static SeatScan parseSeats(Page page, List<List<Object>> raw, HashMap<Pair, String> seatId) {
         int rows = 0, cols = 0;
         List<String> available = new ArrayList<>();
 
@@ -344,7 +346,9 @@ public class Main {
             try {
                 idrow = id.charAt(0) - 'A' + 1;
                 idcol = suffixToInt(id);
+                seatId.put(new Pair(idrow, idcol),id);
             } catch (NumberFormatException e) {
+                e.printStackTrace();
                 continue;
             }
             if (idrow < 1 || idcol < 1)
@@ -364,6 +368,7 @@ public class Main {
             try {
                 price = suffixToInt(label);
             } catch (NumberFormatException e) {
+                e.printStackTrace();
                 continue;
             }
             if (price < minPrice || price > maxPrice)
@@ -495,8 +500,8 @@ public class Main {
                             } catch (TimeoutError e) {
                                 throw new TicketException("No seats for " + formattedDate + " " + time);
                             }
-
-                            SeatScan scan = scanSeats(page, allSeats);
+                            HashMap<Pair, String> seatIdMap=new HashMap<>();
+                            SeatScan scan = scanSeats(page, allSeats,seatIdMap);
                             if (scan.rows() == 0 || scan.cols() == 0)
                                 throw new TicketException("Row or column size is zero");
 
@@ -508,7 +513,7 @@ public class Main {
 
                             int cnt = 0;
                             for (Pair p : selectedSeats) {
-                                String seatId = "" + (char) (p.i + 'A') + (1 + p.j);
+                                String seatId = seatIdMap.get(new Pair(p.i(), p.j()))/* "" + (char) (p.i + 'A') + (1 + p.j) => This expression doesn't always work. Like E06 instead of E6. Fix: use map */;
                                 try {
                                     var seatButton = seatLocator(page, seatId);
                                     if ("available".equals(seatButton.getAttribute("data-seat-state")))
@@ -519,6 +524,8 @@ public class Main {
                                     else
                                         break;
                                 } catch (TimeoutError e) {
+                                    System.err.println("Error selecting seats");
+                                    e.printStackTrace();
                                     break;
                                 }
                             }
@@ -608,7 +615,8 @@ public class Main {
                 }
 
                 System.out.println("Process took " + (System.nanoTime() - sweepStart) / 1e9 + " seconds");
-                Thread.sleep(pollSeconds * 1000L);
+                if (pollSeconds != 0)
+                    Thread.sleep(pollSeconds * 1000L);
             }
 
         } catch (CriticalTicketException e) {
